@@ -12,6 +12,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::AppState;
+use super::limiter::ClientAddr;
 use crate::engine::EngineRequest;
 
 /// Maximum size of a proxied image (8 MiB, like upstream's `image_proxy_max_size`).
@@ -80,45 +81,25 @@ pub fn proxied_url(base_url: &str, secret: &str, url: &str) -> String {
 
 /// Whether a URL may be fetched by the proxy (public http/https host only).
 pub fn is_public_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.trim_matches(['[', ']']).to_lowercase();
-    if host == "localhost" || host.ends_with(".local") || host == "::1" || host == "0.0.0.0" {
-        return false;
-    }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(address) => is_public_address(address),
-        Err(_) => true,
-    }
-}
-
-fn is_public_address(address: std::net::IpAddr) -> bool {
-    match address {
-        std::net::IpAddr::V4(address) => {
-            !(address.is_private()
-                || address.is_loopback()
-                || address.is_link_local()
-                || address.is_broadcast()
-                || address.is_documentation()
-                || address.is_unspecified())
-        }
-        std::net::IpAddr::V6(address) => !(address.is_loopback() || address.is_unspecified()),
-    }
+    url::Url::parse(url).is_ok_and(|parsed| crate::fetch::is_fetchable(&parsed))
 }
 
 /// `GET /image_proxy`.
 pub async fn handler(
     State(state): State<AppState>,
     Query(params): Query<ImageProxyParams>,
+    peer: ClientAddr,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    if let Some(response) = super::handlers::limiter_response(
+        &state,
+        "plain",
+        // The image proxy is not a JSON API: count it like an HTML page so
+        // it does not spend the API bucket (upstream counts non-html only).
+        state.limiter.check(peer.0, &headers, "html"),
+    ) {
+        return response;
+    }
     let settings = state.settings();
     if !settings.server.image_proxy {
         return (
@@ -137,20 +118,14 @@ pub async fn handler(
         return (StatusCode::FORBIDDEN, "the URL is not a public http(s) URL").into_response();
     }
 
-    let mut request = EngineRequest::get(params.url.clone());
-    if let Some(referer) = headers
-        .get(header::REFERER)
-        .and_then(|value| value.to_str().ok())
-    {
-        request = request.header("Referer", referer);
-    }
+    let request = EngineRequest::get(params.url.clone());
     let response = match state
         .searcher
         .network
-        .fetch(
+        .fetch_image(
             request,
             std::time::Duration::from_secs_f64(settings.outgoing.request_timeout.max(1.0)),
-            None,
+            MAX_SIZE,
         )
         .await
     {
@@ -159,22 +134,47 @@ pub async fn handler(
             return (StatusCode::BAD_GATEWAY, format!("upstream error: {error}")).into_response();
         }
     };
-    if response.body.len() > MAX_SIZE {
-        return (StatusCode::BAD_GATEWAY, "image is too large").into_response();
-    }
-    let content_type = response
-        .header("content-type")
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    if !content_type.starts_with("image/") {
+    let Some(content_type) = image_content_type(response.header("content-type")) else {
         return (StatusCode::BAD_GATEWAY, "upstream did not return an image").into_response();
-    }
+    };
+    image_response(content_type, "max-age=86400".to_string(), response.body)
+}
+
+/// Content-Security-Policy for proxied third-party images.  An `<img>` ignores
+/// it, but a proxied SVG opened directly as a document would otherwise run its
+/// scripts on this instance's origin; `sandbox` without `allow-scripts` and
+/// `default-src 'none'` prevent that.
+pub(crate) const PROXIED_IMAGE_CSP: &str =
+    "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
+
+/// Normalise an upstream `Content-Type` to a bare `image/<subtype>` essence, or
+/// `None` when it is not an image.  Parameters are dropped so that nothing the
+/// upstream sent besides the media type is reflected.
+pub(crate) fn image_content_type(raw: Option<&str>) -> Option<String> {
+    let essence = raw?.split(';').next()?.trim().to_ascii_lowercase();
+    let subtype = essence.strip_prefix("image/")?;
+    let token = |c: char| c.is_ascii_alphanumeric() || "!#$&-^_.+".contains(c);
+    (!subtype.is_empty() && subtype.chars().all(token)).then_some(essence)
+}
+
+/// Response for a proxied image, hardened so that it can only be rendered as
+/// an image and never as an active document of this origin.
+pub(crate) fn image_response(
+    content_type: String,
+    cache_control: String,
+    body: Vec<u8>,
+) -> Response {
     (
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "max-age=86400".to_string()),
+            (header::CACHE_CONTROL, cache_control),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                PROXIED_IMAGE_CSP.to_string(),
+            ),
         ],
-        response.body,
+        body,
     )
         .into_response()
 }
@@ -204,6 +204,41 @@ mod tests {
     }
 
     #[test]
+    fn only_image_media_types_are_accepted_and_normalised() {
+        let ct = |raw| image_content_type(Some(raw));
+        assert_eq!(ct("image/png").as_deref(), Some("image/png"));
+        assert_eq!(
+            ct(" Image/SVG+XML ; charset=utf-8").as_deref(),
+            Some("image/svg+xml")
+        );
+        assert_eq!(ct("image/x-icon").as_deref(), Some("image/x-icon"));
+        assert_eq!(ct("text/html"), None);
+        assert_eq!(ct("image/"), None);
+        assert_eq!(ct("image/svg+xml\"><script>"), None);
+        assert_eq!(ct("imagex/png"), None);
+        assert_eq!(image_content_type(None), None);
+    }
+
+    #[test]
+    fn proxied_images_cannot_become_active_documents() {
+        let response = image_response(
+            "image/svg+xml".into(),
+            "max-age=1".into(),
+            b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec(),
+        );
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'"));
+        assert!(
+            csp.split(';')
+                .any(|directive| directive.trim() == "sandbox")
+        );
+        assert!(!csp.contains("allow-scripts"));
+    }
+
+    #[test]
     fn proxy_urls_are_signed() {
         let url = proxied_url(
             "http://localhost:8888",
@@ -212,5 +247,67 @@ mod tests {
         );
         assert!(url.starts_with("http://localhost:8888/image_proxy?url="));
         assert!(url.contains("&h="));
+    }
+
+    #[tokio::test]
+    async fn the_client_referer_is_not_forwarded_upstream() {
+        use std::sync::{Arc, Mutex};
+
+        use tower::ServiceExt as _;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let upstream = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let recorded = recorded.clone();
+            async move {
+                recorded.lock().unwrap().push(headers);
+                ([(header::CONTENT_TYPE, "image/png")], b"png".to_vec())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let mut settings = crate::settings::Settings::defaults();
+        settings.search.wikipedia_index_path.clear();
+        settings.search.local_index_path.clear();
+        settings.engines.clear();
+        settings.server.image_proxy = true;
+        settings.server.secret_key = "image-test".into();
+        let client = crate::fetch::test_public_client(
+            &settings.outgoing,
+            &[("images.example".into(), address)],
+            Arc::new(crate::fetch::public_resolver()),
+        );
+        let mut searcher = crate::aggregator::Searcher::new(settings).unwrap();
+        searcher.network = Arc::new(
+            crate::network::Network::from_settings(&searcher.settings)
+                .unwrap()
+                .with_test_media_client(client),
+        );
+        let state = AppState::new(searcher);
+
+        let url = format!("http://images.example:{}/image.png", address.port());
+        let uri = proxied_url("", "image-test", &url);
+        let response = crate::web::router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .header(header::REFERER, "https://search.example/search?q=secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1, "the upstream image was fetched once");
+        assert!(
+            captured[0].get(header::REFERER).is_none(),
+            "client Referer leaked upstream: {:?}",
+            captured[0]
+        );
+        drop(captured);
+        server.abort();
     }
 }

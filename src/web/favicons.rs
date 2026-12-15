@@ -17,12 +17,12 @@
 use std::time::Duration;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use super::AppState;
-use super::image_proxy::{is_public_url, is_valid, signature};
+use super::image_proxy::{image_content_type, image_response, is_public_url, is_valid, signature};
 use crate::engine::EngineRequest;
 
 /// The path of the favicon proxy (upstream's 'favicon_proxy' route).
@@ -91,9 +91,25 @@ pub fn favicon_url(base_url: &str, secret: &str, result_url: &str) -> String {
 pub async fn handler(
     State(state): State<AppState>,
     Query(params): Query<FaviconParams>,
-    _headers: HeaderMap,
+    peer: super::limiter::ClientAddr,
+    headers: HeaderMap,
 ) -> Response {
-    let secret = state.settings().server.secret_key.clone();
+    if let Some(response) = super::handlers::limiter_response(
+        &state,
+        "plain",
+        state.limiter.check(peer.0, &headers, "html"),
+    ) {
+        return response;
+    }
+    let settings = state.settings();
+    if !settings.server.image_proxy {
+        return (
+            StatusCode::FORBIDDEN,
+            "the image proxy is disabled on this instance",
+        )
+            .into_response();
+    }
+    let secret = settings.server.secret_key.clone();
     let Some(origin) = origin_of(&params.url) else {
         return (
             StatusCode::FORBIDDEN,
@@ -114,14 +130,7 @@ pub async fn handler(
     for path in CANDIDATE_PATHS {
         let url = format!("{origin}{path}");
         if let Some((content_type, body)) = fetch_favicon(&state, &url).await {
-            return (
-                [
-                    (header::CONTENT_TYPE, content_type),
-                    (header::CACHE_CONTROL, format!("max-age={CACHE_MAX_AGE}")),
-                ],
-                body,
-            )
-                .into_response();
+            return image_response(content_type, format!("max-age={CACHE_MAX_AGE}"), body);
         }
     }
     (StatusCode::NOT_FOUND, "no favicon found").into_response()
@@ -135,19 +144,13 @@ async fn fetch_favicon(state: &AppState, url: &str) -> Option<(String, Vec<u8>)>
     let response = state
         .searcher
         .network
-        .fetch(request, timeout, None)
+        .fetch_image(request, timeout, MAX_SIZE)
         .await
         .ok()?;
-    if response.body.is_empty() || response.body.len() > MAX_SIZE {
+    if response.body.is_empty() {
         return None;
     }
-    let content_type = response
-        .header("content-type")
-        .unwrap_or_default()
-        .to_string();
-    if !content_type.starts_with("image/") {
-        return None;
-    }
+    let content_type = image_content_type(response.header("content-type"))?;
     Some((content_type, response.body))
 }
 
@@ -158,11 +161,14 @@ mod tests {
     use crate::settings::Settings;
 
     fn state() -> AppState {
-        AppState::new(Searcher::new(Settings::defaults()).expect("searcher"))
+        let mut settings = Settings::defaults();
+        settings.server.image_proxy = true;
+        settings.server.secret_key = "favicon-test-key".into();
+        AppState::new(Searcher::new(settings).expect("searcher"))
     }
 
     fn secret() -> String {
-        Settings::defaults().server.secret_key
+        "favicon-test-key".into()
     }
 
     #[test]
@@ -227,6 +233,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_image_proxy_also_disables_favicons() {
+        let state = AppState::new(Searcher::new(Settings::defaults()).unwrap());
+        let response = handler(
+            State(state),
+            Query(FaviconParams {
+                url: "https://example.com".into(),
+                h: Some(signature(&secret(), "https://example.com")),
+            }),
+            crate::web::limiter::ClientAddr(None),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn the_handler_refuses_bad_requests_without_network_access() {
         let state = state();
         // No signature at all.
@@ -236,6 +258,7 @@ mod tests {
                 url: "https://example.com/".to_string(),
                 h: None,
             }),
+            crate::web::limiter::ClientAddr(None),
             HeaderMap::new(),
         )
         .await;
@@ -248,6 +271,7 @@ mod tests {
                 url: "https://example.com/".to_string(),
                 h: Some("0".repeat(64)),
             }),
+            crate::web::limiter::ClientAddr(None),
             HeaderMap::new(),
         )
         .await;
@@ -261,6 +285,7 @@ mod tests {
                 url: origin.to_string(),
                 h: Some(signature(&secret(), origin)),
             }),
+            crate::web::limiter::ClientAddr(None),
             HeaderMap::new(),
         )
         .await;

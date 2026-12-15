@@ -419,11 +419,9 @@ pub fn parse_number(number: &str) -> Option<f64> {
     if number.is_empty() {
         return None;
     }
-    let sign = if number.starts_with('-') { "-" } else { "" };
-    let magnitude = number.trim_start_matches(['+', '-']);
-    let (mantissa, exponent) = match magnitude.find(['e', 'E']) {
-        Some(index) => (&magnitude[..index], &magnitude[index + 1..]),
-        None => (magnitude, ""),
+    let (mantissa, exponent) = match number.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (number, None),
     };
     let digits = match (mantissa.rfind('.'), mantissa.rfind(',')) {
         // "1.000,5": the comma is the decimal separator.
@@ -433,7 +431,7 @@ pub fn parse_number(number: &str) -> Option<f64> {
         (Some(_), None) => mantissa.to_string(),
         (None, Some(comma)) => {
             let fraction = &mantissa[comma + 1..];
-            if fraction.len() == 3 && mantissa.len() > 4 {
+            if fraction.len() == 3 && mantissa.trim_start_matches(['+', '-']).len() > 4 {
                 // "1,000" is a thousands separator.
                 mantissa.replace(',', "")
             } else {
@@ -442,15 +440,11 @@ pub fn parse_number(number: &str) -> Option<f64> {
         }
         (None, None) => mantissa.to_string(),
     };
-    let digits = if digits.is_empty() {
-        "0"
-    } else {
-        digits.as_str()
-    };
-    let text = if exponent.is_empty() {
-        format!("{sign}{digits}")
-    } else {
-        format!("{sign}{digits}e{exponent}")
+    // Preserve signs and incomplete exponents so the float parser can reject
+    // malformed numbers instead of silently repairing them.
+    let text = match exponent {
+        Some(exponent) => format!("{digits}e{exponent}"),
+        None => digits,
     };
     text.parse::<f64>().ok().filter(|value| value.is_finite())
 }
@@ -497,8 +491,15 @@ pub fn format_number(value: f64, locale: &str) -> String {
     }
     let magnitude = value.abs();
     if magnitude != 0.0 && !(1e-6..1e12).contains(&magnitude) {
-        // Scientific notation, like upstream's format_scientific.
-        return format!("{value:e}");
+        // Scientific notation, like upstream's format_scientific. Still
+        // needs the same locale decimal separator as the branch below, or a
+        // "de"/"fr" result mixes a comma-free mantissa into an otherwise
+        // comma-formatted answer.
+        let mut text = format!("{value:e}");
+        if uses_decimal_comma(locale) {
+            text = text.replace('.', ",");
+        }
+        return text;
     }
     let mut text = format!("{value:.10}");
     if text.contains('.') {
@@ -613,6 +614,46 @@ mod tests {
     }
 
     #[test]
+    fn numbers_with_missing_digits_or_repeated_signs_are_rejected() {
+        for number in ["+", "-", "--1", "++1", "+-1", "-+1"] {
+            assert_eq!(parse_number(number), None, "accepted {number:?}");
+            assert!(
+                answer(&format!("{number} km in m"), "en").is_none(),
+                "produced an answer for {number:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scientific_notation_requires_a_mantissa_and_exponent() {
+        for number in ["e3", "-e3", "1e", "1E", "1e+", "1e-"] {
+            assert_eq!(parse_number(number), None, "accepted {number:?}");
+            assert!(
+                answer(&format!("{number} km in m"), "en").is_none(),
+                "produced an answer for {number:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_and_scientific_numbers_are_understood() {
+        for (number, expected) in [
+            ("+2", 2.0),
+            ("-0", -0.0),
+            (".5", 0.5),
+            ("-,5", -0.5),
+            ("-0,25", -0.25),
+            ("+1,000", 1000.0),
+            ("-1.000,5", -1000.5),
+            ("1,5e3", 1500.0),
+            ("-1.5E+3", -1500.0),
+            ("+1.5e-3", 0.0015),
+        ] {
+            assert_eq!(parse_number(number), Some(expected), "{number:?}");
+        }
+    }
+
+    #[test]
     fn length_weight_area_volume_and_speed_are_converted() {
         let length = convert(10.0, "km", "miles").unwrap();
         assert_eq!(length.unit, "mi");
@@ -668,6 +709,21 @@ mod tests {
         assert_eq!(format_number(1.5, "de"), "1,5");
         assert_eq!(format_number(1.5, "en"), "1.5");
         assert_eq!(format_number(1000.0, "en"), "1000");
+    }
+
+    #[test]
+    fn scientific_notation_still_uses_the_locale_decimal_separator() {
+        // Outside the plain-decimal range (below 1e-6 or at/above 1e12),
+        // `format_number` switches to scientific notation; that branch must
+        // localize its own decimal point exactly like the plain branch does.
+        let large = format_number(1.5e13, "de");
+        assert!(large.contains(','), "{large}");
+        assert!(!large.contains('.'), "{large}");
+        assert_eq!(format_number(1.5e13, "en"), "1.5e13");
+
+        let small = format_number(2.5e-7, "fr");
+        assert!(small.contains(','), "{small}");
+        assert!(!small.contains('.'), "{small}");
     }
 
     #[test]

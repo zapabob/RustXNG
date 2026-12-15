@@ -1,249 +1,359 @@
 name: release
 
-# Publish the platform binaries on an annotated version tag.
-#
-# rustdsh installs this sidecar with `rdsh rustxng install`, which reads
-# /releases/latest and picks the asset whose name is
-# `rustxng-<tag>-<rustc triple>` (plus `.exe` on Windows). Keep that shape:
-# the tag is part of the file name, so one rule matches every platform.
-
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
-    # Re-run the release for an existing tag. The workflow file is taken from
-    # the dispatched ref, so a broken step can be fixed without moving the tag.
+  workflow_call:
     inputs:
       tag:
-        description: 'Existing tag to publish, e.g. v0.4.0'
+        required: true
+        type: string
+      source_ref:
         required: true
         type: string
       dry_run:
-        description: 'Build and verify everything, upload nothing'
-        required: false
+        type: boolean
+        default: false
+      legacy_assets:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Stable version tag, e.g. v0.27.0'
+        required: true
+        type: string
+      source_ref:
+        description: 'Optional exact commit/ref; publishing still requires main CI'
+        type: string
+      dry_run:
+        description: 'Build and verify; do not publish releases or images'
+        type: boolean
+        default: true
+      legacy_assets:
+        description: 'Use the pre-ARM64 target set for an old release'
         type: boolean
         default: false
 
 permissions:
   contents: read
+  actions: read
 
 env:
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  DRY_RUN: ${{ inputs.dry_run || false }}
+  SOURCE_REF: ${{ inputs.source_ref || '' }}
+  GH_REPO: ${{ github.repository }}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          LEGACY: ${{ inputs.legacy_assets || false }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import os; from tools.release_tools import version; version(os.environ["RELEASE_TAG"])'
+          ref="${SOURCE_REF:-refs/tags/$RELEASE_TAG}"
+          sha=$(git rev-parse --verify --end-of-options "$ref^{commit}")
+          if tagged=$(git rev-parse --verify --end-of-options "refs/tags/$RELEASE_TAG^{commit}" 2>/dev/null); then
+            test "$tagged" = "$sha" || { echo 'tag/source mismatch' >&2; exit 1; }
+          fi
+          if [ "$DRY_RUN" != true ]; then
+            git merge-base --is-ancestor "$sha" origin/main
+            # A dispatch can outrun the main CI run for the release commit
+            # (CI needs several minutes); wait for it instead of failing.
+            deadline=$(( $(date +%s) + 900 ))
+            while :; do
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$sha&event=push&per_page=100" > "$RUNNER_TEMP/ci-runs.json"
+              if python3 tools/release_tools.py ci-gate --tag "$RELEASE_TAG" --sha "$sha" --repository "$GITHUB_REPOSITORY" --runs "$RUNNER_TEMP/ci-runs.json"; then
+                break
+              fi
+              if jq -e '[.workflow_runs[] | select(.name == "ci" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion != "success")] | length > 0' "$RUNNER_TEMP/ci-runs.json" > /dev/null; then
+                echo 'main CI for the release commit completed without success' >&2
+                exit 1
+              fi
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo 'timed out waiting for main CI for the release commit' >&2
+                exit 1
+              fi
+              echo 'Waiting for main CI for the release commit to succeed...'
+              sleep 30
+            done
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          targets = json.loads(Path('.github/release-targets.json').read_text())
+          if os.environ['LEGACY'] == 'true':
+              targets = [target for target in targets if not target.get('since_arm64')]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('matrix=' + json.dumps({'include': targets}, separators=(',', ':')) + '\n')
+              out.write('targets=' + ' '.join(target['target'] for target in targets) + '\n')
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.plan.outputs.sha }}
+          path: source
+      - name: Require matching package versions and real release notes
+        run: |
+          python3 tools/release_tools.py validate --root source --tag "$RELEASE_TAG"
+          python3 tools/release_tools.py notes --root source --tag "$RELEASE_TAG"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: audit-cache
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.22.2-${{ runner.os }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Install pinned release audit tool
+        if: steps.audit-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked --version 0.22.2
+      - name: Audit the actual release lockfile against current advisories
+        working-directory: source
+        run: cargo audit --json > "$RUNNER_TEMP/release-audit.json" 2> "$RUNNER_TEMP/release-audit.log" || true
+      - name: Require current release dependency policy
+        run: python3 tools/check_audit.py "$RUNNER_TEMP/release-audit.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: release-dependency-audit
+          path: |
+            ${{ runner.temp }}/release-audit.json
+            ${{ runner.temp }}/release-audit.log
+          retention-days: 30
+          if-no-files-found: warn
+
   build:
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # glibc 2.35 floor: build on 22.04 so 24.04 and 25.x still run it.
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            artifact: rustxng
-          # Static: runs on any Linux, including Alpine.
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-musl
-            artifact: rustxng
-            musl: true
-          # Both macOS targets build on the arm64 runner: the Apple toolchain
-          # cross-compiles to x86_64, and the Intel runner labels are retired
-          # or queue for hours.
-          - os: macos-15
-            target: aarch64-apple-darwin
-            artifact: rustxng
-          - os: macos-15
-            target: x86_64-apple-darwin
-            artifact: rustxng
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: rustxng.exe
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          ref: ${{ env.RELEASE_TAG }}
-      - uses: dtolnay/rust-toolchain@stable
+          python-version: "3.12"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: source
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: ${{ matrix.target }}
-      - name: Install the musl toolchain
+          workspaces: source -> target
+          key: release-${{ matrix.target }}
+      - name: Install musl
         if: matrix.musl
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-      - name: Build
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build locked release binaries
+        working-directory: source
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Check ARM64 slim build
+        if: matrix.slim_check
+        working-directory: source
+        run: cargo build --locked --no-default-features --target ${{ matrix.target }}
+      - name: Verify binary architecture and version
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.target }}"
-      - name: Check the binary answers
-        shell: bash
-        run: |
-          set -euo pipefail
-          binary="target/${{ matrix.target }}/release/${{ matrix.artifact }}"
-          test -f "$binary"
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            "$binary" --version
-          fi
-      - name: Name the asset after the tag and the target
-        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+          NATIVE: ${{ matrix.native }}
         run: |
           set -euo pipefail
-          source="target/${{ matrix.target }}/release/${{ matrix.artifact }}"
-          name="rustxng-${RELEASE_TAG}-${{ matrix.target }}"
-          case "${{ matrix.artifact }}" in
-            *.exe) name="$name.exe" ;;
-          esac
-          mkdir -p dist
-          cp "$source" "dist/$name"
-          # macOS ships shasum, not sha256sum. Record the bare file name so
-          # `sha256sum --check` works from the download directory.
-          if command -v sha256sum >/dev/null 2>&1; then
-            ( cd dist && sha256sum "$name" > "$name.sha256" )
-          else
-            ( cd dist && shasum -a 256 "$name" > "$name.sha256" )
-          fi
-          cat "dist/$name.sha256"
-          ls -l dist
-      - uses: actions/upload-artifact@v4
+          # macOS ships Bash 3.2, where an empty array with nounset fails.
+          args=(python tools/release_tools.py binary --tag "$RELEASE_TAG" --target "$TARGET" --binary "source/target/$TARGET/release/$ARTIFACT")
+          if [ "$NATIVE" = true ]; then args+=(--native); fi
+          "${args[@]}"
+      - name: Offline startup and fake-engine search
+        if: matrix.native
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: python tools/smoke_agent_setup.py --binary "source/target/$TARGET/release/$ARTIFACT"
+      - name: Package and checksum
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+          target, artifact, tag = (os.environ[key] for key in ('TARGET', 'ARTIFACT', 'RELEASE_TAG'))
+          name = f'rustxng-{tag}-{target}' + ('.exe' if artifact.endswith('.exe') else '')
+          Path('dist').mkdir(exist_ok=True)
+          path = Path('dist') / name
+          shutil.copyfile(Path('source/target') / target / 'release' / artifact, path)
+          with path.open('rb') as stream:
+              digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+          path.with_name(name + '.sha256').write_text(f'{digest}  {name}\n', encoding='utf-8', newline='\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rustxng-${{ matrix.target }}
+          name: binary-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    needs: build
+  stage:
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      published: ${{ steps.stage.outputs.published }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          ref: ${{ env.RELEASE_TAG }}
-      - uses: actions/download-artifact@v4
+          python-version: "3.12"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          pattern: rustxng-*
+          ref: ${{ needs.plan.outputs.sha }}
+          path: source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
           merge-multiple: true
           path: dist
-      - name: Require the complete, expected asset set
-        shell: bash
+      - name: Verify complete asset set
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          SOURCE_SHA: ${{ needs.plan.outputs.sha }}
         run: |
           set -euo pipefail
-          expected="x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc"
-          for target in $expected; do
-            case "$target" in
-              *windows*) name="rustxng-${RELEASE_TAG}-$target.exe" ;;
-              *) name="rustxng-${RELEASE_TAG}-$target" ;;
-            esac
-            test -s "dist/$name" || { echo "missing asset: $name" >&2; exit 1; }
-            test -s "dist/$name.sha256" || { echo "missing sidecar: $name.sha256" >&2; exit 1; }
-          done
-          ls -l dist
-      - name: Compose the release notes from the changelog
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          # Keep the section for this version; fall back to the tag when the
-          # changelog has no entry yet.
-          awk -v want="## [$version]" '
-            $0 ~ "^" want { inside = 1; next }
-            inside && /^## / { exit }
-            inside { print }
-          ' CHANGELOG.md > "$RUNNER_TEMP/section.md"
-          if [ -s "$RUNNER_TEMP/section.md" ]; then
-            { echo "# RustXNG $RELEASE_TAG"; echo; cat "$RUNNER_TEMP/section.md"; } > "$RUNNER_TEMP/notes.md"
-          else
-            { echo "# RustXNG $RELEASE_TAG"; echo; echo "チェックサムは各アセットの .sha256 を参照してください。"; } > "$RUNNER_TEMP/notes.md"
-          fi
-          echo "--- notes ---"
-          head -20 "$RUNNER_TEMP/notes.md"
-      - name: Create the release when it does not exist
+          cp source/LICENSE source/NOTICE dist/
+          read -r -a targets <<< "$TARGETS"
+          python3 tools/release_tools.py manifest --tag "$RELEASE_TAG" --sha "$SOURCE_SHA" --targets "${targets[@]}"
+          python3 tools/release_tools.py notes --root source --tag "$RELEASE_TAG" > "$RUNNER_TEMP/notes.md"
+      - id: stage
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
+          SOURCE_SHA: ${{ needs.plan.outputs.sha }}
+          TARGETS: ${{ needs.plan.outputs.targets }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "release $RELEASE_TAG already exists; adding missing assets"
+          if gh release view "$RELEASE_TAG" --json isDraft > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            if [ "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" = false ]; then
+              mkdir -p "$RUNNER_TEMP/published"
+              gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/published" 2>/dev/null || true
+              if [ -n "$(find "$RUNNER_TEMP/published" -type f -print -quit)" ]; then
+                read -r -a targets <<< "$TARGETS"
+                python3 tools/release_tools.py verify --tag "$RELEASE_TAG" --dist "$RUNNER_TEMP/published" --sha "$SOURCE_SHA" --targets "${targets[@]}"
+                rm -f dist/release-manifest.json
+                cp "$RUNNER_TEMP/published/"* dist/
+                echo 'published=true' >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              # release-please publishes the release before this job runs,
+              # so a first pass can find it published but still assetless.
+              # No published bytes exist to protect yet: fall through and
+              # stage the built assets instead of failing the release.
+              echo 'Release is published but has no assets; staging the built assets.' >&2
+            fi
+          else
+            gh release create "$RELEASE_TAG" --draft --target "$SOURCE_SHA" --title "RustXNG $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          # Rebuilds can replace draft bytes; published bytes are never overwritten.
+          gh release edit "$RELEASE_TAG" --target "$SOURCE_SHA" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+          mkdir -p "$RUNNER_TEMP/verify"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/verify"
+          read -r -a targets <<< "$TARGETS"
+          python3 tools/release_tools.py verify --tag "$RELEASE_TAG" --dist "$RUNNER_TEMP/verify" --sha "$SOURCE_SHA" --targets "${targets[@]}"
+          echo 'published=false' >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !inputs.dry_run && steps.stage.outputs.published != 'true' && needs.plan.outputs.sha == github.sha }}
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-release-assets
+          path: dist/*
+          retention-days: 7
+
+  container:
+    needs: [plan, stage]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      source_ref: ${{ needs.plan.outputs.sha }}
+      dry_run: ${{ inputs.dry_run || false }}
+
+  publish:
+    needs: [plan, stage, container]
+    if: ${{ always() && !inputs.dry_run && needs.stage.result == 'success' && (needs.container.result == 'success' || needs.stage.outputs.published == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish verified release and repair stable aliases on retries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.container.outputs.image }}
+          DIGEST: ${{ needs.container.outputs.digest }}
+          SOURCE_SHA: ${{ needs.plan.outputs.sha }}
+          PUBLISHED: ${{ needs.stage.outputs.published }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          promote=$(python3 tools/release_tools.py promote --tag "$RELEASE_TAG" --current-tag "$current")
+          if [ "$promote" != true ]; then
+            if [ "$PUBLISHED" != true ]; then gh release edit "$RELEASE_TAG" --draft=false --latest=false; fi
+            echo 'Historical release verified; stable image aliases are unchanged.'
             exit 0
           fi
-          gh release create "$RELEASE_TAG" --verify-tag --title "RustXNG $RELEASE_TAG" \
-            --notes-file "$RUNNER_TEMP/notes.md"
-      - name: Upload only the assets the release does not have
-        if: ${{ !inputs.dry_run }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Never overwrite a published asset: a rebuild differs byte for byte,
-          # and replacing it would invalidate every checksum already handed out.
-          # An asset that is already published keeps its bytes; its sidecar is
-          # regenerated from those bytes so the pair still agrees.
-          existing="$RUNNER_TEMP/existing"
-          mkdir -p "$existing"
-          if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/have.txt" 2>/dev/null; then
-            # An existing release may still have no assets (a previous publish
-            # run created it and stopped): gh refuses to download nothing.
-            if [ -s "$RUNNER_TEMP/have.txt" ]; then
-              gh release download "$RELEASE_TAG" --dir "$existing" >/dev/null
-            fi
-          else
-            : > "$RUNNER_TEMP/have.txt"
+          image="${IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}"
+          if [ -z "$DIGEST" ]; then
+            DIGEST=$(docker buildx imagetools inspect "$image:${RELEASE_TAG#v}" | awk '/^Digest:/ {print $2; exit}')
           fi
-          for file in dist/*; do
-            name="$(basename "$file")"
-            case "$name" in *.sha256) continue ;; esac
-            if grep -qxF "$name" "$RUNNER_TEMP/have.txt"; then
-              echo "keep published bytes: $name"
-              cp "$existing/$name" "dist/$name"
-              ( cd dist && sha256sum "$name" > "$name.sha256" )
-            fi
-          done
-          pending=()
-          for file in dist/*; do
-            name="$(basename "$file")"
-            if grep -qxF "$name" "$RUNNER_TEMP/have.txt"; then
-              echo "keep: $name"
-            else
-              pending+=("$file")
-            fi
-          done
-          if [ ${#pending[@]} -eq 0 ]; then
-            echo "nothing to upload"
-          else
-            gh release upload "$RELEASE_TAG" "${pending[@]}"
-          fi
-      - name: Verify the published asset set
-        if: ${{ !inputs.dry_run }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/published.txt"
-          missing=0
-          for file in dist/*; do
-            name="$(basename "$file")"
-            if ! grep -qxF "$name" "$RUNNER_TEMP/published.txt"; then
-              echo "not published: $name" >&2
-              missing=1
-            fi
-          done
-          cat "$RUNNER_TEMP/published.txt"
-          # Prove the published bytes match the published checksums, including
-          # the assets this run did not build (an earlier upload).
-          verify="$RUNNER_TEMP/verify"
-          mkdir -p "$verify"
-          gh release download "$RELEASE_TAG" --dir "$verify" --clobber
-          ( cd "$verify" && sha256sum --check ./*.sha256 )
-          exit "$missing"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull "$image@$DIGEST"
+          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$DIGEST")
+          test "$revision" = "$SOURCE_SHA"
+          bash tools/smoke_container.sh "$image@$DIGEST" "${RELEASE_TAG#v}"
+          if [ "$PUBLISHED" != true ]; then gh release edit "$RELEASE_TAG" --draft=false --latest; fi
+          minor="${RELEASE_TAG%.*}"
+          docker buildx imagetools create --tag "$image:latest" --tag "$image:${minor#v}" "$image@$DIGEST"
