@@ -5,7 +5,7 @@ Requires cargo build --release done first.
 """
 import json, subprocess, sys, time, urllib.error, urllib.request
 
-ROOT = "/home/sahen/File/Prog/searxng-rust"
+ROOT = "/home/user/File/Prog/searxng-rust"
 BIN = ROOT + "/target/release/rustxng"
 
 def main():

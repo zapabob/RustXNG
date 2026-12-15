@@ -6,6 +6,7 @@
 
 pub mod state;
 pub mod util;
+pub mod xml;
 pub mod xpath;
 
 use std::collections::{BTreeMap, HashMap};
@@ -133,7 +134,10 @@ impl EngineResponse {
 }
 
 /// What an engine can return (upstream engine results).
+/// Result carries the dominant payload by design; boxing it would touch
+/// every engine parser for no real gain, so the size difference is intended.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum EngineItem {
     Result(SearchResult),
     Suggestion(String),
@@ -176,6 +180,10 @@ pub enum FailureKind {
     TooManyRequests,
     Http,
     Parse,
+    /// The response parsed, but looks fabricated or unrelated (see \`quality\`).
+    Suspicious,
+    /// The engine kept answering with nothing and is resting for a while.
+    Resting,
     Other,
 }
 
@@ -189,27 +197,36 @@ impl FailureKind {
             Self::TooManyRequests => "too many requests",
             Self::Http => "http error",
             Self::Parse => "parsing error",
+            Self::Suspicious => "suspicious response",
+            Self::Resting => "resting",
             Self::Other => "unexpected error",
         }
     }
 
     /// Suspension key used in the settings.
+    ///
+    /// A timeout is included: an engine that runs into the search deadline
+    /// holds the whole request open, and without a rest it does so on every
+    /// search. One timeout is still tolerated, because a single slow answer
+    /// says nothing about the provider; the second in a row rests it.
     pub fn suspension_key(self) -> Option<&'static str> {
         match self {
             Self::AccessDenied => Some("SearxEngineAccessDenied"),
             Self::Captcha => Some("SearxEngineCaptcha"),
             Self::TooManyRequests => Some("SearxEngineTooManyRequests"),
+            Self::Timeout => Some("SearxEngineTimeout"),
             _ => None,
         }
     }
 
-    /// Classify a status code the way upstream does.
-    pub fn from_status(status: u16) -> Option<Self> {
-        match status {
-            401..=403 => Some(Self::AccessDenied),
-            429 => Some(Self::TooManyRequests),
-            500..=599 => Some(Self::Http),
-            _ => None,
+    /// Whether this failure has to repeat before it suspends the engine.
+    ///
+    /// The hard blocks already say the provider will keep refusing; a timeout
+    /// can be one congested answer, so it needs two in a row.
+    pub fn starts_suspension(self, consecutive_failures: u64) -> bool {
+        match self {
+            Self::Timeout => consecutive_failures >= 2,
+            _ => self.suspension_key().is_some(),
         }
     }
 }
@@ -268,6 +285,8 @@ pub struct EngineMeta {
     pub weight: f64,
     pub timeout: Duration,
     pub base_url: Option<String>,
+    /// Per-engine proxy URL, when the settings ask for one.
+    pub proxy: Option<String>,
     pub search_url: Option<String>,
     pub api_key: Option<String>,
     pub extra: toml::Table,
@@ -305,6 +324,7 @@ impl EngineMeta {
                 .base_url
                 .clone()
                 .or_else(|| config.opt_str("base_url").map(str::to_string)),
+            proxy: config.proxy.clone(),
             search_url: config.search_url.clone(),
             api_key: config.api_key.clone(),
             extra: config.extra.clone(),
@@ -398,6 +418,10 @@ pub trait Engine: Send + Sync {
     fn timeout(&self) -> Duration {
         self.meta().timeout
     }
+    /// Per engine proxy URL, when the settings give this engine one.
+    fn proxy(&self) -> Option<&str> {
+        self.meta().proxy.as_deref()
+    }
     /// Build the HTTP request for the query.
     fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError>;
     /// Parse the response into results.
@@ -406,6 +430,15 @@ pub trait Engine: Send + Sync {
         response: &EngineResponse,
         query: &Query,
     ) -> Result<Vec<EngineItem>, EngineError>;
+
+    /// Whether this engine can answer the query at all.
+    ///
+    /// The default keeps ordinary engines unchanged. Syntax-gated engines can
+    /// override this so unrelated general searches skip them before request
+    /// construction and failure accounting.
+    fn is_applicable(&self, _query: &Query) -> bool {
+        true
+    }
 
     /// Whether this engine queries a local database instead of HTTP
     /// (upstream `engine_type = "offline"`). Offline engines run

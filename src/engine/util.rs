@@ -301,6 +301,150 @@ pub fn encode(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
 }
 
+/// Words that make a question a question but do not name its topic.
+const QUESTION_WORDS: &[&str] = &[
+    "a", "about", "after", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "by", "can", "could", "did", "do", "does", "for", "from", "give", "had",
+    "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "much", "of", "on",
+    "or", "please", "should", "so", "tell", "that", "the", "their", "there", "these", "this",
+    "those", "to", "was", "were", "what", "when", "where", "which", "who", "whom", "whose", "why",
+    "will", "with", "would", "you", "your",
+];
+
+/// The topic words of a long English question, for search APIs that require
+/// every word to match (the MediaWiki family).
+///
+/// "Who holds the all-time record at the Grammys for the most wins in the
+/// album of the year category?" matches no page as a sentence, but
+/// "holds all-time record Grammys wins album year category" does. Short
+/// queries, quoted phrases, operators and non-English text are returned as
+/// typed: dropping words there would change what the user asked for.
+pub fn search_keywords(text: &str) -> String {
+    let text = text.trim();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let plain = text.is_ascii() && !text.contains(['"', ':', '+', '(', ')']);
+    if words.len() < 6 || !plain || words.iter().any(|word| word.starts_with('-')) {
+        return text.to_string();
+    }
+    let kept: Vec<&str> = words
+        .iter()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .filter(|word| {
+            let numeric = word.chars().any(|c| c.is_ascii_digit());
+            let capitalised = word.chars().next().is_some_and(char::is_uppercase)
+                && !QUESTION_WORDS.contains(&word.to_lowercase().as_str());
+            numeric || capitalised || !QUESTION_WORDS.contains(&word.to_lowercase().as_str())
+        })
+        .collect();
+    if kept.len() < 2 {
+        return text.to_string();
+    }
+    kept.join(" ")
+}
+
+/// At most `max` topic words of a long English question, for engines that
+/// require every word to match and hold a small index (Mwmbl returns nothing
+/// for a whole sentence, and nothing for eight words either).
+///
+/// Numbers and capitalised words come first (they name the subject), then the
+/// longest remaining words; the original order is kept. Queries that
+/// `search_keywords` leaves alone are returned as typed.
+pub fn search_few_words(text: &str, max: usize) -> String {
+    let keywords = search_keywords(text);
+    if keywords == text.trim() {
+        return keywords;
+    }
+    let words: Vec<&str> = keywords.split_whitespace().collect();
+    if words.len() <= max {
+        return keywords;
+    }
+    let rank = |word: &str| -> usize {
+        let named = word.chars().any(|c| c.is_ascii_digit())
+            || word.chars().next().is_some_and(char::is_uppercase);
+        // Lower is better: named words first, then by length.
+        (usize::from(!named) << 8) | (255 - word.chars().count().min(255))
+    };
+    let mut order: Vec<usize> = (0..words.len()).collect();
+    order.sort_by_key(|&index| (rank(words[index]), index));
+    order.truncate(max);
+    order.sort_unstable();
+    order
+        .into_iter()
+        .map(|index| words[index])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The topic words of a long English question joined with `OR`.
+///
+/// MediaWiki search requires every word by default, so a sentence's worth of
+/// words matches almost nothing. With `OR` it ranks pages by how many of the
+/// words they hold, which is how a person would look for the page.
+/// Returns `None` for short or non-English text, where the query is left alone.
+pub fn search_any_words(text: &str) -> Option<String> {
+    let keywords = search_keywords(text);
+    if keywords == text.trim() {
+        return None;
+    }
+    let words: Vec<&str> = keywords
+        .split_whitespace()
+        .filter(|word| word.chars().count() > 2)
+        .collect();
+    if words.len() < 2 {
+        return None;
+    }
+    Some(words.join(" OR "))
+}
+
+/// The named things in a long English question, as a MediaWiki query of
+/// quoted phrases ("Grammy Award" OR "Album of the Year").
+///
+/// A second, differently shaped query next to [`search_keywords`]: the
+/// keyword form finds pages about the whole question, this one finds the pages
+/// of the entities it mentions. Runs of capitalised words (or numbers next to
+/// them) count; the first word of a sentence does not, because it is
+/// capitalised anyway. Returns `None` when there is nothing to quote.
+pub fn search_entities(text: &str) -> Option<String> {
+    let text = text.trim();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 6 || !text.is_ascii() || text.contains(['"', ':', '+', '(', ')']) {
+        return None;
+    }
+    let mut runs: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let named = word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+            && index > 0
+            && !QUESTION_WORDS.contains(&word.to_lowercase().as_str());
+        if named {
+            current.push(word);
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    let phrases: Vec<String> = runs
+        .into_iter()
+        .filter(|run| run.iter().any(|word| word.chars().any(char::is_alphabetic)))
+        .map(|run| run.join(" "))
+        .filter(|phrase| phrase.len() > 2)
+        .take(3)
+        .map(|phrase| format!("\"{phrase}\""))
+        .collect();
+    if phrases.is_empty() {
+        None
+    } else {
+        Some(phrases.join(" OR "))
+    }
+}
+
 /// Encode key/value pairs as a query string.
 pub fn query_string(pairs: &[(&str, String)]) -> String {
     pairs
@@ -334,6 +478,9 @@ pub fn locale_language(locale: &str) -> String {
     locale
         .split(['-', '_'])
         .next()
+        .filter(|language| {
+            !language.is_empty() && language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        })
         .unwrap_or("all")
         .to_lowercase()
 }
@@ -348,6 +495,41 @@ pub fn locale_region(locale: &str) -> String {
         Some(region) => region.to_lowercase(),
         None => "all".to_string(),
     }
+}
+
+/// Parse the language pair and payload used by SearXNG's online-dictionary
+/// processors (for example `en-de hello` or `english-german hallo`).
+/// Unknown language identifiers and queries without a payload are rejected.
+pub fn online_dictionary_direction(text: &str) -> Option<(String, String, String)> {
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^.*?([a-z]+)-([a-z]+) (.+)$").expect("dictionary pattern")
+    });
+    let captures = PATTERN.captures(text)?;
+    let payload = captures[3].trim();
+    if payload.is_empty() {
+        return None;
+    }
+    let from = resolve_locale_id(&captures[1])?;
+    let to = resolve_locale_id(&captures[2])?;
+    Some((from, to, payload.to_string()))
+}
+
+fn resolve_locale_id(value: &str) -> Option<String> {
+    crate::locales::LOCALES
+        .iter()
+        .find(|locale| {
+            if value.len() == 2 {
+                locale
+                    .id
+                    .get(..2)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(value))
+            } else {
+                locale.english.eq_ignore_ascii_case(value)
+                    || locale.native.eq_ignore_ascii_case(value)
+            }
+        })
+        .and_then(|locale| locale.id.get(..2))
+        .map(str::to_lowercase)
 }
 
 /// One entry of an RSS 2.0 feed (Google News, Bing News, ...).
@@ -367,7 +549,9 @@ pub struct RssItem {
 /// document is an error here, a feed without items yields an empty list.
 pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, EngineError> {
     let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // Keep the text as written so the spaces around an entity survive; the
+    // fragments are joined first and normalized once by `clean`.
+    reader.config_mut().trim_text(false);
     let mut buffer = Vec::new();
     let mut items = Vec::new();
     let mut item: Option<RssItem> = None;
@@ -380,17 +564,17 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, EngineError> {
         match event {
             quick_xml::events::Event::Start(start) => {
                 let name = start.local_name().as_ref().to_ascii_lowercase();
-                field = match name.as_slice() {
-                    b"item" => {
+                field = match name.as_str() {
+                    "item" => {
                         item = Some(RssItem::default());
                         None
                     }
-                    b"title" if item.is_some() => Some("title"),
-                    b"link" if item.is_some() => Some("link"),
-                    b"description" | b"summary" if item.is_some() => Some("description"),
-                    b"pubdate" | b"published" | b"updated" if item.is_some() => Some("pubdate"),
-                    b"source" if item.is_some() => Some("source"),
-                    b"category" if item.is_some() => Some("category"),
+                    "title" if item.is_some() => Some("title"),
+                    "link" if item.is_some() => Some("link"),
+                    "description" | "summary" if item.is_some() => Some("description"),
+                    "pubdate" | "published" | "updated" if item.is_some() => Some("pubdate"),
+                    "source" if item.is_some() => Some("source"),
+                    "category" if item.is_some() => Some("category"),
                     _ => None,
                 };
                 if field.is_some() {
@@ -400,7 +584,7 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, EngineError> {
             quick_xml::events::Event::CData(text) => {
                 // CDATA sections carry raw HTML ("<br>") in many feeds.
                 if field.is_some() {
-                    let raw = String::from_utf8_lossy(&text.into_inner()).to_string();
+                    let raw = text.into_inner().to_string();
                     captured.push_str(&decode_entities(&raw));
                 }
             }
@@ -408,12 +592,17 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, EngineError> {
                 if field.is_some() {
                     // Feeds use HTML entities (&nbsp;, &#8217;) that the XML
                     // unescaper refuses, so decode the raw text ourselves.
-                    let raw = String::from_utf8_lossy(&text.into_inner()).to_string();
+                    let raw = text.into_inner().to_string();
                     captured.push_str(&decode_entities(&raw));
                 }
             }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                if field.is_some() {
+                    captured.push_str(&resolve_reference(&reference));
+                }
+            }
             quick_xml::events::Event::End(end) => {
-                if end.local_name().as_ref().eq_ignore_ascii_case(b"item") {
+                if end.local_name().as_ref().eq_ignore_ascii_case("item") {
                     if let Some(entry) = item.take() {
                         items.push(entry);
                     }
@@ -444,6 +633,24 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, EngineError> {
     Ok(items)
 }
 
+/// Resolve one entity reference, as `quick-xml` 0.38+ reports it separately
+/// from the surrounding text.
+///
+/// Numeric character references and the predefined XML entities are resolved
+/// by `quick-xml`. Any other name (`&nbsp;`, `&hellip;`, ...) falls back to
+/// `decode_entities`, which decodes the HTML entities it knows and keeps the
+/// rest literal.
+fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(character)) = reference.resolve_char_ref() {
+        return character.to_string();
+    }
+    let name: &str = reference;
+    match quick_xml::escape::resolve_predefined_entity(name) {
+        Some(value) => value.to_string(),
+        None => decode_entities(&format!("&{name};")),
+    }
+}
+
 /// Unwrap the `url=` parameter of a redirect link (Bing News apiclick).
 pub fn unwrap_url_parameter(link: &str) -> String {
     let Some(index) = link.find("url=") else {
@@ -458,6 +665,78 @@ pub fn unwrap_url_parameter(link: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn few_words_keeps_names_and_long_words_in_order() {
+        let text = "How many movies have surpassed 9 million viewers but not reached 10 million viewers in South Korea";
+        let few = search_few_words(text, 4);
+        assert_eq!(few.split_whitespace().count(), 4);
+        assert!(few.contains("South") && few.contains("Korea"));
+        assert_eq!(search_few_words("rust language", 4), "rust language");
+        assert_eq!(
+            search_few_words("\"exact phrase\" with many other words here", 3),
+            "\"exact phrase\" with many other words here"
+        );
+    }
+
+    #[test]
+    fn any_words_joins_the_topic_words_with_or() {
+        assert_eq!(
+            search_any_words(
+                "How many NBA players have scored 60 or more points in a game since 2023?"
+            ),
+            Some(
+                "many OR NBA OR players OR scored OR more OR points OR game OR since OR 2023"
+                    .to_string()
+            )
+        );
+        assert_eq!(search_any_words("what is rust"), None);
+    }
+
+    #[test]
+    fn entities_are_quoted_phrases_of_capitalised_runs() {
+        assert_eq!(
+            search_entities(
+                "Who holds the all-time record at the Grammys for the most wins in the Album of the Year category?"
+            ),
+            Some("\"Grammys\" OR \"Album\" OR \"Year\"".to_string())
+        );
+        assert_eq!(
+            search_entities(
+                "How many NBA players have scored 60 or more points in a game since 2023?"
+            ),
+            Some("\"NBA\"".to_string())
+        );
+        assert_eq!(search_entities("what is rust"), None);
+        assert_eq!(
+            search_entities("how many points were scored in the game last week by them"),
+            None
+        );
+    }
+
+    #[test]
+    fn long_questions_are_reduced_to_their_topic_words() {
+        assert_eq!(
+            search_keywords(
+                "Who holds the all-time record at the Grammys for the most wins in the album of the year category?"
+            ),
+            "holds all-time record Grammys most wins album year category"
+        );
+        // Short queries, phrases, operators and other languages stay as typed.
+        assert_eq!(search_keywords("what is rust"), "what is rust");
+        assert_eq!(
+            search_keywords("\"who is the president of france\" today"),
+            "\"who is the president of france\" today"
+        );
+        assert_eq!(
+            search_keywords("how to use the tokio runtime in a program site:docs.rs"),
+            "how to use the tokio runtime in a program site:docs.rs"
+        );
+        assert_eq!(
+            search_keywords("東京の今日の天気はどうですか教えてください本当に"),
+            "東京の今日の天気はどうですか教えてください本当に"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -465,6 +744,47 @@ mod tests {
         assert_eq!(decode_entities("a &amp; b &lt;c&gt;"), "a & b <c>");
         assert_eq!(decode_entities("a&nbsp;b"), "a b");
         assert_eq!(decode_entities("it&#8217;s &#x2764;"), "it’s ❤");
+    }
+
+    /// The `<item>` shape Google News and Bing News return.
+    fn rss_item(title: &str, link: &str, description: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>{title}</title><link>{link}</link><description>{description}</description></item></channel></rss>"#
+        )
+    }
+
+    #[test]
+    fn rss_resolves_named_decimal_and_hex_references() {
+        let xml = rss_item(
+            "Rock &amp; Roll",
+            "https://example.com/search?a=1&amp;b=2",
+            "A&#x26;B and C&#38;D",
+        );
+        let items = parse_rss(&xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Rock & Roll");
+        assert_eq!(items[0].link, "https://example.com/search?a=1&b=2");
+        assert_eq!(items[0].description, "A&B and C&D");
+    }
+
+    #[test]
+    fn rss_normalizes_whitespace_once_after_joining_fragments() {
+        let xml = rss_item("Rock  &amp;  Roll", "https://example.com/", "a&nbsp;b");
+        let items = parse_rss(&xml).unwrap();
+        assert_eq!(items[0].title, "Rock & Roll");
+        assert_eq!(items[0].description, "a b");
+    }
+
+    #[test]
+    fn rss_cdata_and_plain_text_are_unchanged() {
+        let xml = rss_item(
+            "plain title",
+            "https://example.com/",
+            "<![CDATA[<b>Rust &amp; Go</b>]]>",
+        );
+        let items = parse_rss(&xml).unwrap();
+        assert_eq!(items[0].title, "plain title");
+        assert_eq!(items[0].description, "<b>Rust & Go</b>");
     }
 
     #[test]
@@ -521,11 +841,53 @@ mod tests {
     }
 
     #[test]
+    fn locale_language_rejects_url_syntax() {
+        for (locale, expected) in [
+            ("ja-JP", "ja"),
+            ("EN_us", "en"),
+            ("simple", "simple"),
+            ("", "all"),
+            ("all", "all"),
+            ("auto", "all"),
+            ("en/", "all"),
+            ("en\\", "all"),
+            ("en.", "all"),
+            ("en@", "all"),
+            ("en?", "all"),
+            ("en#", "all"),
+            ("en:", "all"),
+            ("en%2f", "all"),
+            ("-US", "all"),
+        ] {
+            assert_eq!(locale_language(locale), expected, "{locale:?}");
+        }
+    }
+
+    #[test]
     fn html_extraction_helpers_work() {
         let html = parse_html("<ul><li><a href=\"/x\">Title</a><p>Body</p></li></ul>");
         let items = select_elements(&html, "li").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(text_of(items[0], "a").as_deref(), Some("Title"));
         assert_eq!(attr_of(items[0], "a", "href").as_deref(), Some("/x"));
+    }
+
+    #[test]
+    fn online_dictionary_direction_parses_language_pairs() {
+        assert_eq!(
+            online_dictionary_direction("en-de hello"),
+            Some(("en".to_string(), "de".to_string(), "hello".to_string()))
+        );
+        assert_eq!(
+            online_dictionary_direction("english-german hallo"),
+            Some(("en".to_string(), "de".to_string(), "hallo".to_string()))
+        );
+        assert_eq!(
+            online_dictionary_direction("ja-en 東京 tower"),
+            Some(("ja".to_string(), "en".to_string(), "東京 tower".to_string()))
+        );
+        assert_eq!(online_dictionary_direction("xx-yy hello"), None);
+        assert_eq!(online_dictionary_direction("hello world"), None);
+        assert_eq!(online_dictionary_direction("en-de"), None);
     }
 }
